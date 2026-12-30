@@ -33,7 +33,7 @@ actor CameraClient {
                report: @escaping @Sendable (Int) -> Void) async throws -> Data {
         if !piecesOnly {
             do {
-                return try await run { try await $0.photo(handle) }
+                return try await run { try await $0.photo(handle, report: report) }
             } catch let error as CameraError where error.code == 0x2007 {
                 piecesOnly = true
                 await disconnect()  // start again with a clean session

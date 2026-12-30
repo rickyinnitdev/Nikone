@@ -1,5 +1,5 @@
 import Foundation
-import Network
+import Darwin
 
 /// The connection is unusable; reconnecting may help.
 struct LinkError: LocalizedError {
@@ -31,48 +31,61 @@ extension Data {
 }
 
 /// One TCP connection to the camera.
+///
+/// A plain socket rather than NWConnection, so the receive buffer can be kept small. The camera's
+/// Wi-Fi stack is weak, and iOS otherwise invites it to send large bursts.
 final class Channel: @unchecked Sendable {
-    private let connection: NWConnection
-    private let queue = DispatchQueue(label: "p600.channel")
+    private let host: String
+    private let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+    private let reader = DispatchQueue(label: "p600.read")
+    private let writer = DispatchQueue(label: "p600.write")  // separate, as reads block
 
     init(host: String) {
-        let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true
-        let parameters = NWParameters(tls: nil, tcp: tcp)
-        // The camera's Wi-Fi has no internet, so iOS would otherwise try mobile data.
-        parameters.requiredInterfaceType = .wifi
-        connection = NWConnection(host: NWEndpoint.Host(host), port: 15740, using: parameters)
+        self.host = host
     }
 
-    /// Cancels the connection if the work is not finished in time, which fails the pending call.
-    private func deadline(_ seconds: Double?) -> DispatchWorkItem {
-        let item = DispatchWorkItem { [connection] in connection.cancel() }
-        if let seconds { queue.asyncAfter(deadline: .now() + seconds, execute: item) }
-        return item
+    deinit {
+        Darwin.close(descriptor)
+    }
+
+    private func set(_ level: Int32, _ option: Int32, _ value: Int32) {
+        var value = value
+        setsockopt(descriptor, level, option, &value, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    private func failure(_ what: String) -> LinkError {
+        let reason = errno == EAGAIN ? "timed out" : String(cString: strerror(errno))
+        return LinkError(message: "\(what): \(reason).")
+    }
+
+    private func perform<T>(on queue: DispatchQueue,
+                            _ work: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { done in
+            queue.async { done.resume(with: Result { try work() }) }
+        }
     }
 
     func open() async throws {
-        let timer = deadline(10)
-        defer { timer.cancel() }
-        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
-            var finished = false  // only touched on `queue`
-            connection.stateUpdateHandler = { state in
-                guard !finished else { return }
-                switch state {
-                case .ready:
-                    finished = true
-                    done.resume()
-                case .failed(let error):
-                    finished = true
-                    done.resume(throwing: LinkError(message: error.localizedDescription))
-                case .cancelled:
-                    finished = true
-                    done.resume(throwing: LinkError(message: "The camera did not answer."))
-                default:
-                    break  // .waiting also covers the Local Network permission prompt
+        try await perform(on: writer) { [self] in
+            set(SOL_SOCKET, SO_RCVBUF, 64 * 1024)  // must be set before connecting
+            set(SOL_SOCKET, SO_NOSIGPIPE, 1)
+            set(IPPROTO_TCP, TCP_NODELAY, 1)
+            set(IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, 8)
+            // The camera's Wi-Fi has no internet, so keep iOS from using mobile data.
+            let wifi = if_nametoindex("en0")
+            if wifi != 0 { set(IPPROTO_IP, IP_BOUND_IF, Int32(wifi)) }
+
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = UInt16(15740).bigEndian
+            address.sin_addr.s_addr = inet_addr(host)
+            let result = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
-            connection.start(queue: queue)
+            guard result == 0 else { throw failure("Could not reach the camera") }
         }
     }
 
@@ -81,52 +94,61 @@ final class Channel: @unchecked Sendable {
         packet.append32(UInt32(8 + payload.count))
         packet.append32(type)
         packet.append(payload)
-        let timer = deadline(30)
-        defer { timer.cancel() }
-        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
-            connection.send(content: packet, completion: .contentProcessed { error in
-                if let error {
-                    done.resume(throwing: LinkError(message: error.localizedDescription))
-                } else {
-                    done.resume()
+        let bytes = [UInt8](packet)
+        try await perform(on: writer) { [self] in
+            var sent = 0
+            while sent < bytes.count {
+                let n = bytes.withUnsafeBytes {
+                    Darwin.send(descriptor, $0.baseAddress! + sent, bytes.count - sent, 0)
                 }
-            })
-        }
-    }
-
-    private func read(_ count: Int, timeout: Double?) async throws -> Data {
-        var buffer = Data()
-        while buffer.count < count {
-            let wanted = min(count - buffer.count, 65536)
-            let timer = deadline(timeout)
-            defer { timer.cancel() }
-            let chunk = try await withCheckedThrowingContinuation { (done: CheckedContinuation<Data, Error>) in
-                connection.receive(minimumIncompleteLength: min(wanted, 32768), maximumLength: wanted) { data, _, _, error in
-                    if let data, !data.isEmpty {
-                        done.resume(returning: data)
-                    } else {
-                        let why = error?.localizedDescription ?? "The camera closed the connection."
-                        done.resume(throwing: LinkError(message: why))
-                    }
-                }
+                guard n > 0 else { throw failure("Could not send to the camera") }
+                sent += n
             }
-            buffer.append(chunk)
         }
-        return buffer
     }
 
-    func receive(timeout: Double? = 30) async throws -> (type: UInt32, body: Data) {
-        let header = try await read(8, timeout: timeout)
-        let length = Int(try header.uint(0, bytes: 4))
-        let type = UInt32(try header.uint(4, bytes: 4))
-        guard length >= 8, length < 200_000_000 else {
-            throw LinkError(message: "The camera sent a malformed packet.")
+    /// Blocking read of exactly `count` bytes. `progress` is called about every 64 KB.
+    private func read(_ count: Int, progress: ((Int) -> Void)? = nil) throws -> Data {
+        var buffer = [UInt8](repeating: 0, count: count)
+        var done = 0
+        var reported = 0
+        while done < count {
+            let n = buffer.withUnsafeMutableBytes {
+                recv(descriptor, $0.baseAddress! + done, min(count - done, 65536), 0)
+            }
+            if n == 0 { throw LinkError(message: "The camera closed the connection.") }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw failure("The camera stopped sending after \(done / 1000) of \(count / 1000) KB")
+            }
+            done += n
+            if done - reported >= 65536 || done == count {
+                reported = done
+                progress?(done)
+            }
         }
-        return (type, try await read(length - 8, timeout: timeout))
+        return Data(buffer)
+    }
+
+    /// A nil timeout waits forever.
+    func receive(timeout: Int? = 15,
+                 progress: ((Int) -> Void)? = nil) async throws -> (type: UInt32, body: Data) {
+        try await perform(on: reader) { [self] in
+            var limit = timeval(tv_sec: timeout ?? 0, tv_usec: 0)
+            setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &limit,
+                       socklen_t(MemoryLayout<timeval>.size))
+            let header = try read(8)
+            let length = Int(try header.uint(0, bytes: 4))
+            let type = UInt32(try header.uint(4, bytes: 4))
+            guard length >= 8, length < 200_000_000 else {
+                throw LinkError(message: "The camera sent a malformed packet.")
+            }
+            return (type, try read(length - 8, progress: progress))
+        }
     }
 
     func close() {
-        connection.cancel()
+        shutdown(descriptor, SHUT_RDWR)  // wakes a blocked read
     }
 }
 
@@ -180,7 +202,8 @@ final class PTPSession {
         _ = try await command(0x1002, [1])  // open session
     }
 
-    private func command(_ opcode: UInt16, _ parameters: [UInt32] = []) async throws -> Data {
+    private func command(_ opcode: UInt16, _ parameters: [UInt32] = [],
+                         report: (@Sendable (Int) -> Void)? = nil) async throws -> Data {
         var request = Data()
         request.append32(1)
         request.append(UInt8(opcode & 0xFF))
@@ -193,7 +216,11 @@ final class PTPSession {
         var data = Data()
         var expected: UInt64?
         while true {
-            let (type, body) = try await commands.receive()
+            let before = data.count
+            // While a data packet arrives, count its bytes (less its 4-byte transaction ID).
+            let (type, body) = try await commands.receive(progress: report.map { report in
+                { report(before + max($0 - 4, 0)) }
+            })
             switch type {
             case 9:
                 expected = try body.uint(4, bytes: 8)
@@ -238,23 +265,24 @@ final class PTPSession {
         try await command(0x100A, [handle])
     }
 
-    func photo(_ handle: UInt32) async throws -> Data {
-        try await command(0x1009, [handle])
+    func photo(_ handle: UInt32, report: @escaping @Sendable (Int) -> Void) async throws -> Data {
+        try await command(0x1009, [handle], report: report)
     }
 
     /// Fetches a photo 256 KB at a time, for when the camera cannot send it in one go.
     func photoInPieces(_ handle: UInt32, size: Int,
-                       report: @Sendable (Int) -> Void) async throws -> Data {
+                       report: @escaping @Sendable (Int) -> Void) async throws -> Data {
         var data = Data()
         var failures = 0
         while data.count < size {
             try Task.checkCancellation()
             let wanted = min(size - data.count, 256 * 1024)
             do {
-                let piece = try await command(0x101B, [handle, UInt32(data.count), UInt32(wanted)])
+                let offset = data.count
+                let piece = try await command(0x101B, [handle, UInt32(offset), UInt32(wanted)],
+                                              report: { report(offset + $0) })
                 guard !piece.isEmpty else { throw LinkError(message: "The camera sent an empty piece.") }
                 data.append(piece)
-                report(data.count)
                 failures = 0
             } catch let error as CameraError where error.code == 0x2007 && failures < 3 {
                 failures += 1

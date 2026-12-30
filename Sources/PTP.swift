@@ -36,7 +36,9 @@ final class Channel: @unchecked Sendable {
     private let queue = DispatchQueue(label: "p600.channel")
 
     init(host: String) {
-        let parameters = NWParameters.tcp
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcp)
         // The camera's Wi-Fi has no internet, so iOS would otherwise try mobile data.
         parameters.requiredInterfaceType = .wifi
         connection = NWConnection(host: NWEndpoint.Host(host), port: 15740, using: parameters)
@@ -99,7 +101,7 @@ final class Channel: @unchecked Sendable {
             let timer = deadline(timeout)
             defer { timer.cancel() }
             let chunk = try await withCheckedThrowingContinuation { (done: CheckedContinuation<Data, Error>) in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: wanted) { data, _, _, error in
+                connection.receive(minimumIncompleteLength: min(wanted, 32768), maximumLength: wanted) { data, _, _, error in
                     if let data, !data.isEmpty {
                         done.resume(returning: data)
                     } else {
@@ -240,17 +242,19 @@ final class PTPSession {
         try await command(0x1009, [handle])
     }
 
-    /// Fetches a photo 512 KB at a time, for when the camera cannot send it in one go.
-    func photoInPieces(_ handle: UInt32, size: Int) async throws -> Data {
+    /// Fetches a photo 256 KB at a time, for when the camera cannot send it in one go.
+    func photoInPieces(_ handle: UInt32, size: Int,
+                       report: @Sendable (Int) -> Void) async throws -> Data {
         var data = Data()
         var failures = 0
         while data.count < size {
             try Task.checkCancellation()
-            let wanted = min(size - data.count, 512 * 1024)
+            let wanted = min(size - data.count, 256 * 1024)
             do {
                 let piece = try await command(0x101B, [handle, UInt32(data.count), UInt32(wanted)])
                 guard !piece.isEmpty else { throw LinkError(message: "The camera sent an empty piece.") }
                 data.append(piece)
+                report(data.count)
                 failures = 0
             } catch let error as CameraError where error.code == 0x2007 && failures < 3 {
                 failures += 1

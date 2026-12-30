@@ -105,6 +105,9 @@ struct GalleryView: View {
                     ProgressView(value: Double(progress.done), total: Double(progress.total))
                 }
                 Text(library.status).font(.footnote).foregroundStyle(.secondary)
+                if !library.transfer.isEmpty {
+                    Text(library.transfer).font(.footnote).monospacedDigit()
+                }
                 if library.downloading {
                     Button("Stop", role: .destructive) { library.cancelDownload() }
                 } else if selecting {
@@ -157,9 +160,10 @@ struct Cell: View {
                         .padding(5).foregroundStyle(.white, .green)
                 }
             }
-            // Reload after a reconnect, when cached details are cleared.
-            .task(id: library.infos[handle] == nil) {
+            .task(id: library.generation) {
                 image = await library.thumbnail(handle)
+                // The picture first; details (for the "saved" badge) after.
+                _ = try? await library.info(handle, isBackground: true)
             }
     }
 }

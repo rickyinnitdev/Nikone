@@ -31,12 +31,14 @@ struct PreviewView: View {
                 } else if let failure {
                     Text(failure).multilineTextAlignment(.center).padding()
                 } else {
-                    ProgressView("Loading photo...")
+                    ProgressView(library.transfer.isEmpty ? "Loading photo..." : library.transfer)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if library.downloading { Text(library.status).font(.footnote) }
+            if library.downloading {
+                Text("\(library.status)  \(library.transfer)").font(.footnote)
+            }
             HStack {
                 Button { index -= 1 } label: { Image(systemName: "chevron.left").padding() }
                     .disabled(index == 0)

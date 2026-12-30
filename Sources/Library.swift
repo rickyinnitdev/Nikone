@@ -10,6 +10,8 @@ final class Library: ObservableObject {
     @Published var connected = false
     @Published var loading = false
     @Published var status = ""
+    @Published var transfer = ""  // progress of the photo being fetched
+    @Published var generation = 0  // bumped on every connect
     @Published var progress: (done: Int, total: Int)?
     @Published var errorMessage: String?
     @Published private(set) var saved = Set(UserDefaults.standard.stringArray(forKey: "saved") ?? [])
@@ -39,6 +41,7 @@ final class Library: ObservableObject {
             infos.removeAll()
             selected.removeAll()
             handles = found
+            generation += 1
             connected = true
             status = found.isEmpty ? "No JPEG photos on the camera." : "\(found.count) photos"
         } catch {
@@ -49,7 +52,7 @@ final class Library: ObservableObject {
         }
     }
 
-    private func info(_ handle: UInt32, isBackground: Bool) async throws -> PhotoInfo {
+    func info(_ handle: UInt32, isBackground: Bool) async throws -> PhotoInfo {
         if let known = infos[handle] { return known }
         let new = try await camera.run(isBackground: isBackground) { try await $0.info(handle) }
         infos[handle] = new
@@ -57,7 +60,6 @@ final class Library: ObservableObject {
     }
 
     func thumbnail(_ handle: UInt32) async -> UIImage? {
-        _ = try? await info(handle, isBackground: true)
         if let cached = thumbnails.object(forKey: NSNumber(value: handle)) { return cached }
         guard let data = try? await camera.run(isBackground: true, { try await $0.thumbnail(handle) }),
               let image = UIImage(data: data) else { return nil }
@@ -69,7 +71,15 @@ final class Library: ObservableObject {
     func original(_ handle: UInt32) async throws -> Data {
         if let hit = originals.first(where: { $0.handle == handle }) { return hit.data }
         let size = try await info(handle, isBackground: false).size
-        let data = try await camera.photo(handle, size: size)
+        let started = Date()
+        transfer = String(format: "Fetching %.1f MB...", Double(size) / 1_000_000)
+        defer { transfer = "" }
+        let data = try await camera.photo(handle, size: size) { done in
+            let speed = Double(done) / 1000 / max(Date().timeIntervalSince(started), 0.1)
+            let text = String(format: "%.1f of %.1f MB at %.0f KB/s",
+                              Double(done) / 1_000_000, Double(size) / 1_000_000, speed)
+            Task { @MainActor in self.transfer = text }
+        }
         originals.append((handle, data))
         if originals.count > 4 { originals.removeFirst() }
         return data

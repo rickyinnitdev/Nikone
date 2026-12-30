@@ -4,6 +4,7 @@ import Foundation
 actor CameraClient {
     private var session: PTPSession?
     private var busy = false
+    private var piecesOnly = false
     private var urgent: [CheckedContinuation<Void, Never>] = []
     private var background: [CheckedContinuation<Void, Never>] = []
 
@@ -27,14 +28,18 @@ actor CameraClient {
         }
     }
 
-    /// The full JPEG. Falls back to fetching in pieces if the camera gives up (0x2007).
-    func photo(_ handle: UInt32, size: Int) async throws -> Data {
-        do {
-            return try await run { try await $0.photo(handle) }
-        } catch let error as CameraError where error.code == 0x2007 {
-            await disconnect()  // start again with a clean session
-            return try await run { try await $0.photoInPieces(handle, size: size) }
+    /// The full JPEG. Switches to fetching in pieces once the camera gives up (0x2007).
+    func photo(_ handle: UInt32, size: Int,
+               report: @escaping @Sendable (Int) -> Void) async throws -> Data {
+        if !piecesOnly {
+            do {
+                return try await run { try await $0.photo(handle) }
+            } catch let error as CameraError where error.code == 0x2007 {
+                piecesOnly = true
+                await disconnect()  // start again with a clean session
+            }
         }
+        return try await run { try await $0.photoInPieces(handle, size: size, report: report) }
     }
 
     func disconnect() async {

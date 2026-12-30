@@ -3,6 +3,17 @@ on:
   push:
   workflow_dispatch:
 jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Camera code against a fake camera
+        run: bash Tests/run.sh
+      - name: Earlier versions, for comparison
+        if: always()
+        run: bash Tests/run.sh compare
   build:
     runs-on: macos-latest
     steps:

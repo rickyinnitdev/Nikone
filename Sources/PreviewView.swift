@@ -79,7 +79,7 @@ struct PreviewView: View {
             file = url
         } catch is CancellationError {
         } catch {
-            failure = error.localizedDescription
+            failure = library.describe(error)
         }
     }
 }

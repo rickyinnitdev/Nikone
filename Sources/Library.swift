@@ -11,7 +11,7 @@ final class Library: ObservableObject {
     @Published var loading = false
     @Published var status = ""
     @Published var transfer = ""  // progress of the photo being fetched
-    @Published var generation = 0  // bumped on every connect
+    @Published var generation = 0  // bumped to load missing thumbnails
     @Published var progress: (done: Int, total: Int)?
     @Published var errorMessage: String?
     @Published private(set) var saved = Set(UserDefaults.standard.stringArray(forKey: "saved") ?? [])
@@ -20,6 +20,7 @@ final class Library: ObservableObject {
     private let thumbnails = NSCache<NSNumber, UIImage>()
     private var originals: [(handle: UInt32, data: Data)] = []
     private var downloadTask: Task<Void, Never>?
+    private var thumbnailsStopped = false
 
     var downloading: Bool { progress != nil }
 
@@ -43,12 +44,39 @@ final class Library: ObservableObject {
             handles = found
             generation += 1
             connected = true
+            thumbnailsStopped = false
             status = found.isEmpty ? "No JPEG photos on the camera." : "\(found.count) photos"
         } catch {
             connected = false
             status = ""
-            errorMessage = "\(error.localizedDescription)\n\nTurn on the camera's Wi-Fi and join it in "
+            errorMessage = "\(describe(error))\n\nTurn on the camera's Wi-Fi and join it in "
                 + "Settings > Wi-Fi. Also check that Settings > Nikone > Local Network is on."
+        }
+    }
+
+    /// The message, with the app version so that it is clear which build it came from.
+    func describe(_ error: Error) -> String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+        return "\(error.localizedDescription)\n(Nikone \(version ?? "?"))"
+    }
+
+    /// Ends the camera session when the app leaves the screen. Otherwise iOS freezes the app with
+    /// the session open, and the camera may refuse the next connection.
+    func setOnScreen(_ onScreen: Bool) {
+        var time = UIBackgroundTaskIdentifier.invalid
+        let finish = {
+            UIApplication.shared.endBackgroundTask(time)
+            time = .invalid
+        }
+        time = UIApplication.shared.beginBackgroundTask(expirationHandler: finish)
+        Task {
+            if onScreen {
+                await camera.setPaused(false)
+                generation += 1
+            } else {
+                await camera.setPaused(true)
+            }
+            finish()
         }
     }
 
@@ -59,12 +87,19 @@ final class Library: ObservableObject {
         return new
     }
 
+    /// Nil if the camera has none, or if it is not known yet.
     func thumbnail(_ handle: UInt32) async -> UIImage? {
         if let cached = thumbnails.object(forKey: NSNumber(value: handle)) { return cached }
-        guard let data = try? await camera.run(isBackground: true, { try await $0.thumbnail(handle) }),
-              let image = UIImage(data: data) else { return nil }
-        thumbnails.setObject(image, forKey: NSNumber(value: handle))
-        return image
+        do {
+            let data = try await camera.run(isBackground: true) { try await $0.thumbnail(handle) }
+            guard let image = UIImage(data: data) else { return nil }
+            thumbnails.setObject(image, forKey: NSNumber(value: handle))
+            return image
+        } catch let error as LinkError {
+            thumbnailsStopped = true
+            if !downloading { status = "\(error.message)\nPull down to reconnect." }
+        } catch {}
+        return nil
     }
 
     /// Full JPEG, keeping the last few in memory.
@@ -82,6 +117,10 @@ final class Library: ObservableObject {
         }
         originals.append((handle, data))
         if originals.count > 4 { originals.removeFirst() }
+        if thumbnailsStopped {  // the camera is back
+            thumbnailsStopped = false
+            generation += 1
+        }
         return data
     }
 
@@ -127,7 +166,7 @@ final class Library: ObservableObject {
                 status = "Stopped. Saved \(new) photos."
             } catch {
                 status = "Saved \(new) photos before an error."
-                errorMessage = error.localizedDescription
+                errorMessage = describe(error)
             }
             progress = nil
             UIApplication.shared.isIdleTimerDisabled = false
@@ -136,7 +175,7 @@ final class Library: ObservableObject {
 
     func cancelDownload() {
         downloadTask?.cancel()
-        status = "Stopping after this photo..."
+        status = "Stopping..."
     }
 
     private func save(_ data: Data, name: String) async throws {

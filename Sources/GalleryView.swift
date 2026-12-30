@@ -6,6 +6,7 @@ struct PreviewTarget: Identifiable {
 
 struct GalleryView: View {
     @EnvironmentObject private var library: Library
+    @Environment(\.scenePhase) private var phase
     @State private var selecting = false
     @State private var preview: PreviewTarget?
 
@@ -24,6 +25,10 @@ struct GalleryView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbar }
             .safeAreaInset(edge: .bottom) { bottomBar }
+        }
+        .onChange(of: phase) { phase in
+            if phase == .background { library.setOnScreen(false) }
+            if phase == .active { library.setOnScreen(true) }
         }
         .fullScreenCover(item: $preview) { PreviewView(index: $0.id) }
         .alert("Something went wrong", isPresented: Binding(
@@ -161,7 +166,7 @@ struct Cell: View {
                 }
             }
             .task(id: library.generation) {
-                image = await library.thumbnail(handle)
+                if let loaded = await library.thumbnail(handle) { image = loaded }
                 // The picture first; details (for the "saved" badge) after.
                 _ = try? await library.info(handle, isBackground: true)
             }

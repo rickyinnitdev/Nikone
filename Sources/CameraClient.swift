@@ -27,6 +27,16 @@ actor CameraClient {
         }
     }
 
+    /// The full JPEG. Falls back to fetching in pieces if the camera gives up (0x2007).
+    func photo(_ handle: UInt32, size: Int) async throws -> Data {
+        do {
+            return try await run { try await $0.photo(handle) }
+        } catch let error as CameraError where error.code == 0x2007 {
+            await disconnect()  // start again with a clean session
+            return try await run { try await $0.photoInPieces(handle, size: size) }
+        }
+    }
+
     func disconnect() async {
         await lock(false)
         drop()

@@ -68,7 +68,8 @@ final class Library: ObservableObject {
     /// Full JPEG, keeping the last few in memory.
     func original(_ handle: UInt32) async throws -> Data {
         if let hit = originals.first(where: { $0.handle == handle }) { return hit.data }
-        let data = try await camera.run { try await $0.photo(handle) }
+        let size = try await info(handle, isBackground: false).size
+        let data = try await camera.photo(handle, size: size)
         originals.append((handle, data))
         if originals.count > 4 { originals.removeFirst() }
         return data

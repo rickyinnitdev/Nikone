@@ -240,6 +240,26 @@ final class PTPSession {
         try await command(0x1009, [handle])
     }
 
+    /// Fetches a photo 512 KB at a time, for when the camera cannot send it in one go.
+    func photoInPieces(_ handle: UInt32, size: Int) async throws -> Data {
+        var data = Data()
+        var failures = 0
+        while data.count < size {
+            try Task.checkCancellation()
+            let wanted = min(size - data.count, 512 * 1024)
+            do {
+                let piece = try await command(0x101B, [handle, UInt32(data.count), UInt32(wanted)])
+                guard !piece.isEmpty else { throw LinkError(message: "The camera sent an empty piece.") }
+                data.append(piece)
+                failures = 0
+            } catch let error as CameraError where error.code == 0x2007 && failures < 3 {
+                failures += 1
+                try await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+        return data
+    }
+
     func close() {
         commands.close()
         events.close()

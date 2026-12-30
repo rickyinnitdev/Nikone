@@ -71,9 +71,6 @@ final class Channel: @unchecked Sendable {
             set(SOL_SOCKET, SO_NOSIGPIPE, 1)
             set(IPPROTO_TCP, TCP_NODELAY, 1)
             set(IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, 8)
-            // The camera's Wi-Fi has no internet, so keep iOS from using mobile data.
-            let wifi = if_nametoindex("en0")
-            if wifi != 0 { set(IPPROTO_IP, IP_BOUND_IF, Int32(wifi)) }
 
             var address = sockaddr_in()
             address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)

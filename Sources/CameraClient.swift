@@ -50,17 +50,17 @@ actor CameraClient {
 
     private func connected() async throws -> PTPSession {
         if let session { return session }
-        var last: Error = LinkError(message: "No camera address answered.")
+        var failures: [String] = []
         for host in ["192.168.1.1", "192.168.0.1"] {
             do {
                 let new = try await PTPSession.connect(host: host)
                 session = new
                 return new
             } catch {
-                last = error
+                failures.append("\(host): \(error.localizedDescription)")
             }
         }
-        throw LinkError(message: last.localizedDescription)
+        throw LinkError(message: failures.joined(separator: "\n"))
     }
 
     private func drop() {

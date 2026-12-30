@@ -1,0 +1,79 @@
+import Foundation
+
+/// Runs one camera command at a time, connecting and reconnecting as needed.
+actor CameraClient {
+    private var session: PTPSession?
+    private var busy = false
+    private var urgent: [CheckedContinuation<Void, Never>] = []
+    private var background: [CheckedContinuation<Void, Never>] = []
+
+    /// `isBackground` work (thumbnails) waits behind anything the user asked for.
+    func run<T>(isBackground: Bool = false,
+                _ work: @Sendable (PTPSession) async throws -> T) async throws -> T {
+        await lock(isBackground)
+        defer { unlock() }
+        try Task.checkCancellation()
+        do {
+            return try await work(try await connected())
+        } catch is LinkError {
+            // The camera often drops an idle connection: reconnect and retry once.
+            drop()
+            do {
+                return try await work(try await connected())
+            } catch let error as LinkError {
+                drop()
+                throw error
+            }
+        }
+    }
+
+    func disconnect() async {
+        await lock(false)
+        drop()
+        unlock()
+    }
+
+    private func connected() async throws -> PTPSession {
+        if let session { return session }
+        var last: Error = LinkError(message: "No camera address answered.")
+        for host in ["192.168.1.1", "192.168.0.1"] {
+            do {
+                let new = try await PTPSession.connect(host: host)
+                session = new
+                return new
+            } catch {
+                last = error
+            }
+        }
+        throw LinkError(message: last.localizedDescription)
+    }
+
+    private func drop() {
+        session?.close()
+        session = nil
+    }
+
+    private func lock(_ isBackground: Bool) async {
+        if !busy {
+            busy = true
+            return
+        }
+        await withCheckedContinuation { waiter in
+            if isBackground {
+                background.append(waiter)
+            } else {
+                urgent.append(waiter)
+            }
+        }
+    }
+
+    private func unlock() {
+        if !urgent.isEmpty {
+            urgent.removeFirst().resume()
+        } else if !background.isEmpty {
+            background.removeLast().resume()  // newest first: that is what is on screen
+        } else {
+            busy = false
+        }
+    }
+}
